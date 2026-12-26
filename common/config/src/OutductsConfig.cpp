@@ -84,7 +84,9 @@ outduct_element_config_t::outduct_element_config_t() :
     useTlsVersion1_3(false),
     doX509CertificateVerification(false),
     verifySubjectAltNameInX509Certificate(false),
-    certificationAuthorityPemFileForVerification("") {}
+    certificationAuthorityPemFileForVerification(""),
+    clientCertificateChainPemFile(""),
+    clientPrivateKeyPemFile("") {}
 
 outduct_element_config_t::~outduct_element_config_t() {}
 
@@ -134,7 +136,9 @@ outduct_element_config_t::outduct_element_config_t(const outduct_element_config_
     useTlsVersion1_3(o.useTlsVersion1_3),
     doX509CertificateVerification(o.doX509CertificateVerification),
     verifySubjectAltNameInX509Certificate(o.verifySubjectAltNameInX509Certificate),
-    certificationAuthorityPemFileForVerification(o.certificationAuthorityPemFileForVerification) { }
+    certificationAuthorityPemFileForVerification(o.certificationAuthorityPemFileForVerification),
+    clientCertificateChainPemFile(o.clientCertificateChainPemFile),
+    clientPrivateKeyPemFile(o.clientPrivateKeyPemFile) { }
 
 //a move constructor: X(X&&)
 outduct_element_config_t::outduct_element_config_t(outduct_element_config_t&& o) noexcept :
@@ -181,7 +185,9 @@ outduct_element_config_t::outduct_element_config_t(outduct_element_config_t&& o)
     useTlsVersion1_3(o.useTlsVersion1_3),
     doX509CertificateVerification(o.doX509CertificateVerification),
     verifySubjectAltNameInX509Certificate(o.verifySubjectAltNameInX509Certificate),
-    certificationAuthorityPemFileForVerification(std::move(o.certificationAuthorityPemFileForVerification)) { }
+    certificationAuthorityPemFileForVerification(std::move(o.certificationAuthorityPemFileForVerification)),
+    clientCertificateChainPemFile(std::move(o.clientCertificateChainPemFile)),
+    clientPrivateKeyPemFile(std::move(o.clientPrivateKeyPemFile)) { }
 
 //a copy assignment: operator=(const X&)
 outduct_element_config_t& outduct_element_config_t::operator=(const outduct_element_config_t& o) {
@@ -229,6 +235,8 @@ outduct_element_config_t& outduct_element_config_t::operator=(const outduct_elem
     useTlsVersion1_3 = o.useTlsVersion1_3;
     doX509CertificateVerification = o.doX509CertificateVerification;
     verifySubjectAltNameInX509Certificate = o.verifySubjectAltNameInX509Certificate;
+    clientCertificateChainPemFile = o.clientCertificateChainPemFile;
+    clientPrivateKeyPemFile = o.clientPrivateKeyPemFile;
     certificationAuthorityPemFileForVerification = o.certificationAuthorityPemFileForVerification;
     return *this;
 }
@@ -279,6 +287,8 @@ outduct_element_config_t& outduct_element_config_t::operator=(outduct_element_co
     useTlsVersion1_3 = o.useTlsVersion1_3;
     doX509CertificateVerification = o.doX509CertificateVerification;
     verifySubjectAltNameInX509Certificate = o.verifySubjectAltNameInX509Certificate;
+    clientCertificateChainPemFile = std::move(o.clientCertificateChainPemFile);
+    clientPrivateKeyPemFile = std::move(o.clientPrivateKeyPemFile);
     certificationAuthorityPemFileForVerification = std::move(o.certificationAuthorityPemFileForVerification);
     return *this;
 }
@@ -328,6 +338,8 @@ bool outduct_element_config_t::operator==(const outduct_element_config_t & o) co
         (useTlsVersion1_3 == o.useTlsVersion1_3) &&
         (doX509CertificateVerification == o.doX509CertificateVerification) &&
         (verifySubjectAltNameInX509Certificate == o.verifySubjectAltNameInX509Certificate) &&
+        (clientCertificateChainPemFile == o.clientCertificateChainPemFile) &&
+        (clientPrivateKeyPemFile == o.clientPrivateKeyPemFile) &&
         (certificationAuthorityPemFileForVerification == o.certificationAuthorityPemFileForVerification);
 }
 
@@ -378,6 +390,9 @@ bool OutductsConfig::SetValuesFromPropertyTree(const boost::property_tree::ptree
     unsigned int vectorIndex = 0;
     BOOST_FOREACH(const boost::property_tree::ptree::value_type & outductElementConfigPt, outductElementConfigVectorPt) {
         outduct_element_config_t & outductElementConfig = m_outductElementConfigVector[vectorIndex++];
+        // A reused config slot must never inherit credentials from an earlier parse.
+        outductElementConfig.clientCertificateChainPemFile.clear();
+        outductElementConfig.clientPrivateKeyPemFile.clear();
         try {
             outductElementConfig.name = outductElementConfigPt.second.get<std::string>("name");
             outductElementConfig.convergenceLayer = outductElementConfigPt.second.get<std::string>("convergenceLayer");
@@ -546,11 +561,34 @@ bool OutductsConfig::SetValuesFromPropertyTree(const boost::property_tree::ptree
                 catch (const boost::property_tree::ptree_bad_data&) {
                     outductElementConfig.certificationAuthorityPemFileForVerification.clear();
                 }
+                // Local Apache-2.0 addition: no partial or opportunistic client identity.
+                const auto& settings = outductElementConfigPt.second;
+                if (settings.count("clientCertificateChainPemFile") || settings.count("clientPrivateKeyPemFile")) {
+                    if (settings.count("clientCertificateChainPemFile") != 1 ||
+                        settings.count("clientPrivateKeyPemFile") != 1 ||
+                        !outductElementConfig.tryUseTls || !outductElementConfig.tlsIsRequired ||
+                        !outductElementConfig.doX509CertificateVerification ||
+                        !outductElementConfig.verifySubjectAltNameInX509Certificate ||
+                        outductElementConfig.certificationAuthorityPemFileForVerification.empty()) {
+                        LOG_ERROR(subprocess) << "TCPCLv4 client credentials require a pair and mandatory verified TLS";
+                        return false;
+                    }
+                    const std::string chain = settings.get<std::string>("clientCertificateChainPemFile");
+                    const std::string key = settings.get<std::string>("clientPrivateKeyPemFile");
+                    if (chain.empty() || key.empty() || chain.find('\0') != std::string::npos ||
+                        key.find('\0') != std::string::npos) {
+                        LOG_ERROR(subprocess) << "Invalid TCPCLv4 client credential path";
+                        return false;
+                    }
+                    outductElementConfig.clientCertificateChainPemFile = chain;
+                    outductElementConfig.clientPrivateKeyPemFile = key;
+                }
             }
             else {
                 static const std::vector<std::string> VALID_TCPCL_V4_OUTDUCT_PARAMETERS = { 
                     "tcpclV4MyMaxRxSegmentSizeBytes", "tryUseTls", "tlsIsRequired", "useTlsVersion1_3",
-                    "doX509CertificateVerification", "verifySubjectAltNameInX509Certificate", "certificationAuthorityPemFileForVerification" };
+                    "doX509CertificateVerification", "verifySubjectAltNameInX509Certificate", "certificationAuthorityPemFileForVerification",
+                    "clientCertificateChainPemFile", "clientPrivateKeyPemFile" };
                 
                 for (std::vector<std::string>::const_iterator it = VALID_TCPCL_V4_OUTDUCT_PARAMETERS.cbegin(); it != VALID_TCPCL_V4_OUTDUCT_PARAMETERS.cend(); ++it) {
                     if (outductElementConfigPt.second.count(*it) != 0) {
@@ -688,6 +726,10 @@ boost::property_tree::ptree OutductsConfig::GetNewPropertyTree() const {
             outductElementConfigPt.put("useTlsVersion1_3", outductElementConfig.useTlsVersion1_3);
             outductElementConfigPt.put("doX509CertificateVerification", outductElementConfig.doX509CertificateVerification);
             outductElementConfigPt.put("verifySubjectAltNameInX509Certificate", outductElementConfig.verifySubjectAltNameInX509Certificate);
+            if (!outductElementConfig.clientCertificateChainPemFile.empty() || !outductElementConfig.clientPrivateKeyPemFile.empty()) {
+                outductElementConfigPt.put("clientCertificateChainPemFile", outductElementConfig.clientCertificateChainPemFile.string());
+                outductElementConfigPt.put("clientPrivateKeyPemFile", outductElementConfig.clientPrivateKeyPemFile.string());
+            }
             outductElementConfigPt.put("certificationAuthorityPemFileForVerification", outductElementConfig.certificationAuthorityPemFileForVerification.string()); //.string() prevents nested quotes in json file
         }
     }

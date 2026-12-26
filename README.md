@@ -1,3 +1,40 @@
+## banderson777 interoperability fork
+
+This independent Apache-2.0 fork starts at [NASA HDTN f92cec5](https://github.com/nasa/HDTN/commit/f92cec5cad507cb69a3a05188334ba29ffdbbf5e).
+The archive notice below describes upstream. NASA has not endorsed
+these changes. Retain the NASA source notices and [license](LICENSE.md).
+
+* The [CCSDS and BPSec extensions](https://github.com/banderson777/bpsec-bplib-integration/blob/e75b833/docs/hdtn-native.md)
+  add opt-in security profiles and a bounded SQLite custody relay.
+  Build with `-DHDTN_ENABLE_CCSDS_CUSTODY=ON` for that relay. Choose the
+  runtime role explicitly. The build option alone does not enable custody.
+* The [TCPCLv4 client identity extension](https://github.com/banderson777/bpsec-bplib-integration/blob/e75b833/docs/alma-hdtn-mtls.md)
+  accepts `clientCertificateChainPemFile` and `clientPrivateKeyPemFile`
+  together. Require TLS and verify the remote chain and BundleEID.
+  Protect the node key and provision trust separately. An HDTN client
+  can authenticate to the Rust listener. This does not add a client
+  certificate requirement to HDTN listeners.
+
+Both patches are included. Do not apply them again. For the combined
+Linux build, install the upstream dependencies and SQLite development
+files. Run from the source root with Ninja and OpenSSL support.
+
+```bash
+export HDTN_SOURCE_ROOT="$PWD"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_OPENSSL_SUPPORT=ON -DENABLE_BPSEC=ON \
+  -DHDTN_ENABLE_CCSDS_CUSTODY=ON -DUSE_WEB_INTERFACE=OFF
+cmake --build build --target hdtn-one-process hdtn-interop-tests -j2
+work=$(mktemp -d)
+(cd "$work" && "$HDTN_SOURCE_ROOT/build/tests/unit_tests/hdtn-interop-tests" --report_level=short)
+```
+
+The test executable uses its working directory for logs and statistics.
+Keep the supplied test profiles on isolated networks. The
+[relay matrix](https://github.com/banderson777/bpsec-bplib-integration/blob/main/docs/alma-cla-resources.md)
+uses an additional lab-only byte counter in a disposable build.
+The counter is absent from this fork.
+
 # *IMPORTANT: This application is no longer being actively maintained*
 
 - **Security Reports:** Disclosures and vulnerability reports are unmonitored and will not be addressed. 

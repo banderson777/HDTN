@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file BpSecBundleProcessor.cpp
  * @author  Nadia Kortas <nadia.kortas@nasa.gov>
@@ -924,6 +925,9 @@ bool BpSecBundleProcessor::TryEncryptBundle(EvpCipherCtxWrapper& ctxWrapper,
     const uint64_t* insertBcbBeforeThisBlockNumberIfNotNull,
     const bool renderInPlaceWhenFinished)
 {
+    // RFC 9173 §4.3.1: this implementation carries exactly one IV per BCB.
+    // Never use that IV for two GCM operations, even via the low-level API.
+    if (numTargetBlockNumbers != 1 || !targetBlockNumbers) return false;
     std::unique_ptr<Bpv7CanonicalBlock> blockPtr = boost::make_unique<Bpv7BlockConfidentialityBlock>();
     Bpv7BlockConfidentialityBlock& bcb = *(reinterpret_cast<Bpv7BlockConfidentialityBlock*>(blockPtr.get()));
 

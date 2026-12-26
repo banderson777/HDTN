@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file TcpclV4Induct.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -199,11 +200,15 @@ void TcpclV4Induct::ConnectionReadyToBeDeletedNotificationReceived() {
 
 void TcpclV4Induct::OnContactHeaderCallback_FromIoServiceThread(TcpclV4BundleSink * thisTcpclBundleSinkPtr) {
     m_mapNodeIdToOpportunisticBundleQueueMutex.lock();
-    m_mapNodeIdToOpportunisticBundleQueue.erase(thisTcpclBundleSinkPtr->GetRemoteNodeId());
-    OpportunisticBundleQueue & opportunisticBundleQueue = m_mapNodeIdToOpportunisticBundleQueue[thisTcpclBundleSinkPtr->GetRemoteNodeId()];
-    //opportunisticBundleQueue.m_bidirectionalLinkPtr = thisTcpclBundleSinkPtr;
-    opportunisticBundleQueue.m_maxTxBundlesInPipeline = thisTcpclBundleSinkPtr->Virtual_GetMaxTxBundlesInPipeline();
-    opportunisticBundleQueue.m_remoteNodeId = thisTcpclBundleSinkPtr->GetRemoteNodeId();
+    // Old duplex callbacks and bounded send waits can still hold a
+    // reference during a reconnect. Keep one stable queue per peer for
+    // the lifetime of this induct. Its pipeline limit is induct-local.
+    auto result = m_mapNodeIdToOpportunisticBundleQueue.try_emplace(thisTcpclBundleSinkPtr->GetRemoteNodeId());
+    OpportunisticBundleQueue& opportunisticBundleQueue = result.first->second;
+    if (result.second) {
+        opportunisticBundleQueue.m_maxTxBundlesInPipeline = thisTcpclBundleSinkPtr->Virtual_GetMaxTxBundlesInPipeline();
+        opportunisticBundleQueue.m_remoteNodeId = thisTcpclBundleSinkPtr->GetRemoteNodeId();
+    }
     m_mapNodeIdToOpportunisticBundleQueueMutex.unlock();
     thisTcpclBundleSinkPtr->SetTryGetOpportunisticDataFunction(boost::bind(&TcpclV4Induct::BundleSinkTryGetData_FromIoServiceThread, this, boost::ref(opportunisticBundleQueue), boost::placeholders::_1));
     thisTcpclBundleSinkPtr->SetNotifyOpportunisticDataAckedCallback(boost::bind(&TcpclV4Induct::BundleSinkNotifyOpportunisticDataAcked_FromIoServiceThread, this, boost::ref(opportunisticBundleQueue)));

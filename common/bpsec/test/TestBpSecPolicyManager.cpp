@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file TestBpSecPolicyManager.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -29,6 +30,7 @@
 #include <boost/make_unique.hpp>
 #include <boost/regex.hpp>
 #include "Environment.h"
+#include "BinaryConversions.h"
 
 
 BOOST_AUTO_TEST_CASE(BpSecPolicyManagerTestCase)
@@ -713,11 +715,20 @@ R"({
         BundleViewV7 bvTx;
         BOOST_REQUIRE(bvTx.CopyAndLoadBundle(bundleSerializedOriginal.data(), bundleSerializedOriginal.size()));
         BOOST_REQUIRE_EQUAL(bvTx.GetNumCanonicalBlocks(), 2);
-        BOOST_REQUIRE(bpSecPolicyManagerTx.FindPolicyAndProcessOutgoingBundle(bvTx, policyProcessingCtxTx, THIS_EID_SECURITY_SOURCE));
-        BOOST_REQUIRE(bvTx.RenderInPlace(PaddedMallocatorConstants::PADDING_ELEMENTS_BEFORE));
-        BOOST_REQUIRE_EQUAL(bvTx.GetNumCanonicalBlocks(), 3);
-        BOOST_REQUIRE_GT(bvTx.m_renderedBundle.size(), bundleSerializedOriginal.size()); //bundle gets bigger with added security
-        encryptedBundle.assign((const uint8_t*)bvTx.m_renderedBundle.data(), ((const uint8_t*)bvTx.m_renderedBundle.data()) + bvTx.m_renderedBundle.size());
+        // Production must not reuse one IV for two targets. Preserve
+        // the negative receiver test below with independent fixture bytes:
+        // one valid payload tag using the public test key, and a deliberately
+        // invalid all-zero extension tag. Only one encryption was performed.
+        BOOST_REQUIRE(!bpSecPolicyManagerTx.FindPolicyAndProcessOutgoingBundle(bvTx, policyProcessingCtxTx, THIS_EID_SECURITY_SOURCE));
+        BOOST_REQUIRE_EQUAL(bvTx.GetNumCanonicalBlocks(), 2);
+        BOOST_REQUIRE(BinaryConversions::HexStringToBytes(
+            "9f8807040082028202018202820101820100821903e8011903e8850c03010058498201020201"
+            "8202820a018382014c000102030405060708090a0b820203820407828182015084d42b604774"
+            "586e180f04efe794476181820150000000000000000000000000000000008504021000581a00"
+            "00000000000000000000000000000000000000000000000000850101100058317a4673953329"
+            "076ba8b0c6110f32c042231aa8a0e4113477fc1a43ca444c85333219ebe8f96257682a02b6d0"
+            "0cf25b39dfff"
+            , encryptedBundle));
     }
 
     //RFC9172 takes precidence over policy

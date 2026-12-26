@@ -1,3 +1,4 @@
+# Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 add_executable(unit-tests
     src/test_main.cpp
     ../../common/tcpcl/test/TestTcpcl.cpp
@@ -108,3 +109,19 @@ set_property(
 		$<$<BOOL:${LOG_TO_SUBPROCESS_FILES}>:LOG_TO_SUBPROCESS_FILES>
 		$<$<BOOL:${LOG_TO_ERROR_FILE}>:LOG_TO_ERROR_FILE>
 )
+
+# Reuse upstream suites without compiling unrelated transport applications.
+# The default test executable still includes every case.
+if(HDTN_ENABLE_CCSDS_CUSTODY AND ENABLE_BPSEC)
+    add_executable(hdtn-interop-tests EXCLUDE_FROM_ALL
+        src/test_main.cpp
+        ../../common/bpcodec/test/TestBundleViewV7.cpp
+        ../../common/bpcodec/test/TestBpsecDefaultSecurityContexts.cpp
+        ../../common/bpcodec/test/TestBpv7Crc.cpp
+        ../../common/bpsec/test/TestBpsecDefault.cpp
+        ../../common/bpsec/test/TestInitializationVectors.cpp
+        ../../common/bpsec/test/TestBpSecPolicyManager.cpp
+        ../../common/config/test/TestBpSecConfig.cpp)
+    target_link_libraries(hdtn-interop-tests PRIVATE ingress_async_lib bpsec_lib
+        bpcodec config_lib log_lib hdtn_util Boost::unit_test_framework Boost::timer)
+endif()

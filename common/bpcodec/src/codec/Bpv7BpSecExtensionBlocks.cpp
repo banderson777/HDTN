@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file Bpv7BpSecExtensionBlocks.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -24,6 +25,8 @@
 #include "codec/bpv7.h"
 #include "codec/Bpv7Crc.h"
 #include "CborUint.h"
+#include <cstdlib>
+#include <cstring>
 #include <boost/format.hpp>
 #include <boost/make_unique.hpp>
 
@@ -249,7 +252,15 @@ uint64_t Bpv7AbstractSecurityBlock::SerializeBpv7(uint8_t * serialization) {
     //   the result.  This field SHALL be represented by the
     //   applicable CBOR representation of the result value, in
     //   accordance with Section 3.10.
-    thisSerializationSize = SerializeIdValuePairsVecBpv7(blockSpecificDataSerialization, m_securityResults, bufferSize, true);
+    // Preserve the single empty result if the relay reserializes this BCB.
+    if (m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY && m_securityContextId == 2 &&
+        m_securityTargets.size() == 1 && m_securityTargets[0] == 1 && m_securityResults.empty()) {
+        if (bufferSize < 2) return 0;
+        blockSpecificDataSerialization[0] = 0x81;
+        blockSpecificDataSerialization[1] = 0x80;
+        thisSerializationSize = 2;
+    }
+    else thisSerializationSize = SerializeIdValuePairsVecBpv7(blockSpecificDataSerialization, m_securityResults, bufferSize, true);
     blockSpecificDataSerialization += thisSerializationSize;
     
     RecomputeCrcAfterDataModification(serialization, serializationSizeCanonical);
@@ -263,7 +274,10 @@ uint64_t Bpv7AbstractSecurityBlock::GetCanonicalBlockTypeSpecificDataSerializati
     if (IsSecurityContextParametersPresent()) {
         serializationSize += IdValuePairsVecBpv7SerializationSize(m_securityContextParametersOptional, false);
     }
-    serializationSize += IdValuePairsVecBpv7SerializationSize(m_securityResults, true);
+    if (m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY && m_securityContextId == 2 &&
+        m_securityTargets.size() == 1 && m_securityTargets[0] == 1 && m_securityResults.empty())
+        serializationSize += 2;
+    else serializationSize += IdValuePairsVecBpv7SerializationSize(m_securityResults, true);
     return serializationSize;
 }
 
@@ -302,7 +316,7 @@ bool Bpv7AbstractSecurityBlock::Virtual_DeserializeExtensionBlockDataBpv7() {
     serialization += cborUintSizeDecoded;
     bufferSize -= cborUintSizeDecoded;
 
-    if(!m_securitySource.DeserializeBpv7(serialization, &numBytesTakenToDecode, m_dataLength)) {
+    if(!m_securitySource.DeserializeBpv7(serialization, &numBytesTakenToDecode, bufferSize)) {
         return false; //failure
     }
     serialization += numBytesTakenToDecode;
@@ -318,6 +332,21 @@ bool Bpv7AbstractSecurityBlock::Virtual_DeserializeExtensionBlockDataBpv7() {
         bufferSize -= tmpNumBytesTakenToDecode64;
     }
 
+    // RFC 9173 §4.4: [[]] is one empty result set, not a missing
+    // result array. The dedicated payload acceptor consumes this form.
+    // Custody relays preserve it without reading keys or moving the tag.
+    if (m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY &&
+        m_securityContextId == 2 && m_securityTargets.size() == 1 && m_securityTargets[0] == 1 &&
+        bufferSize == 2 && serialization[0] == 0x81 && serialization[1] == 0x80) {
+        const char* profile = std::getenv("HDTN_ENDPOINT_PROFILE");
+        if ((!profile || std::strcmp(profile, "accept-bcb") != 0) &&
+            !std::getenv("HDTN_CCS_DB") && !std::getenv("HDTN_CCS_TRANSIT")) return false;
+        m_securityResults.clear();
+        return true;
+    }
+    // Never turn a missing target result into a valid appended-tag result.
+    if (m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY &&
+        m_securityContextId == 2 && (!bufferSize || serialization[0] == 0x80)) return false;
     if (!DeserializeIdValuePairsVecBpv7(serialization, tmpNumBytesTakenToDecode64, bufferSize, m_securityResults,
         static_cast<BPSEC_SECURITY_CONTEXT_IDENTIFIERS>(m_securityContextId), false, maxElements, true))
     {

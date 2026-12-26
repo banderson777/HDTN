@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 ﻿/**
  * @file receive.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -26,6 +27,11 @@
  * This file contains the implemetation for the ingress module of HDTN.
  */
 #include "ingress.h"
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+#include "CcsCustody.h"
+#endif
+#include <set>
+#include <cstdlib>
 //#include "util/tsc.h"
 #include "codec/bpv6.h"
 #include "Logger.h"
@@ -193,6 +199,13 @@ private:
     std::size_t m_eventsTooManyInStorageCutThroughQueue;
     std::size_t m_eventsTooManyInEgressCutThroughQueue;
     std::size_t m_eventsTooManyInAllCutThroughQueues;
+    // An endpoint profile is dedicated to one role and one payload service.
+    // Empty selects ordinary HDTN policy routing (including keyless transit).
+    std::string m_endpoint;
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+    std::unique_ptr<CcsCustody> m_custody;
+    bool m_udpControls = false;
+#endif
     std::atomic<bool> m_running;
     std::atomic_uint64_t m_nextBundleUniqueIdAtomic;
 
@@ -365,6 +378,9 @@ void Ingress::Stop() {
     m_pimpl->Stop();
 }
 void Ingress::Impl::Stop() {
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+    if (m_custody) m_custody->Stop();
+#endif
     m_inductManager.Clear();
 
 
@@ -451,7 +467,67 @@ bool Ingress::Impl::Init(const HdtnConfig& hdtnConfig, const boost::filesystem::
     //HDTN shall default m_myCustodialServiceId to 0 although it is changeable in the hdtn config json file
     M_HDTN_EID_CUSTODY.Set(m_hdtnConfig.m_myNodeId, m_hdtnConfig.m_myCustodialServiceId);
 
-    M_HDTN_EID_SECURITY_SOURCE.Set(m_hdtnConfig.m_myNodeId, 1); //todo 1 for service id?
+    if (const char* profile = std::getenv("HDTN_ENDPOINT_PROFILE")) {
+        m_endpoint = profile;
+        if (m_endpoint != "source-bcb" && m_endpoint != "source-bib" &&
+            m_endpoint != "accept-bcb" && m_endpoint != "accept-bib") return false;
+#ifndef BPSEC_SUPPORT_ENABLED
+        return false;
+#endif
+    }
+    // Match the exact administrative EID in the configured source rule.
+    // Preserve the original service for deployments outside this profile.
+    M_HDTN_EID_SECURITY_SOURCE.Set(m_hdtnConfig.m_myNodeId,
+        m_endpoint.empty() ? 1 : m_hdtnConfig.m_myCustodialServiceId);
+
+    if (std::getenv("HDTN_CCS_TRANSIT")) {
+#ifndef HDTN_ENABLE_CCSDS_CUSTODY
+        return false;
+#endif
+        if (m_hdtnConfig.m_enforceBundlePriority || !m_endpoint.empty() ||
+            std::string(std::getenv("HDTN_CCS_TRANSIT")) != "1") return false;
+    }
+    if (std::getenv("HDTN_CCS_DB")) {
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+        // Dedicated keyless transit custodian. Explicitly disallow combining
+        // endpoint processing or fragment generation with this first profile.
+        if (std::getenv("HDTN_CCS_TRANSIT") || !m_endpoint.empty() ||
+            !bpSecConfigFilePath.empty() || m_hdtnConfig.m_myCustodialServiceId ||
+            m_hdtnConfig.m_fragmentBundlesLargerThanBytes) return false;
+        const auto& ins = m_hdtnConfig.m_inductsConfig.m_inductElementConfigVector;
+        const auto& outs = m_hdtnConfig.m_outductsConfig.m_outductElementConfigVector;
+        if (ins.size() != 1 || m_hdtnConfig.m_enforceBundlePriority) return false;
+        // Only the controlled loopback test uses UDP. Deployed relay mode
+        // binds the return path to the sole configured duplex TCPCL outduct.
+        m_udpControls = std::getenv("HDTN_CCS_TRUSTED_UDP_TEST") != nullptr;
+        if (m_udpControls) {
+            if (std::string(std::getenv("HDTN_CCS_TRUSTED_UDP_TEST")) != "1") return false;
+            if (ins.front().convergenceLayer != "udp" || outs.size()!=2) return false;
+            for (const auto& out : outs)
+                if (out.convergenceLayer != "udp" || out.remoteHostname != "127.0.0.1") return false;
+        } else if (ins.front().convergenceLayer != "tcpcl_v4" || outs.size()!=1 ||
+                   outs.front().convergenceLayer != "tcpcl_v4" ||
+                   !outs.front().tcpclAllowOpportunisticReceiveBundles ||
+                   !std::getenv("HDTN_CCS_DOWNSTREAM") ||
+                   std::to_string(outs.front().nextHopNodeId) != std::getenv("HDTN_CCS_DOWNSTREAM")) return false;
+        try {
+            m_custody.reset(new CcsCustody(m_hdtnConfig.m_myNodeId,
+                m_hdtnConfig.m_maxBundleSizeBytes, [this](padded_vector_uint8_t& frame) {
+                    // Re-enter ordinary route selection with an already processed
+                    // bundle. No second hop-count increment or custody admission.
+                    std::unique_ptr<zmq::message_t> unused;
+                    if (!ProcessPaddedData(frame.data(),frame.size(),unused,frame,false,false,true)) {
+                        LOG_WARNING(subprocess) << "HDTN CCS route unavailable, retaining offer";
+                    }
+                }));
+        } catch (const std::exception& e) {
+            LOG_ERROR(subprocess) << "HDTN CCS initialization failed: " << e.what();
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
 
     M_HDTN_EID_ECHO.Set(m_hdtnConfig.m_myNodeId, m_hdtnConfig.m_myBpEchoServiceId);
 
@@ -749,6 +825,10 @@ void Ingress::Impl::ReadZmqAcksThreadFunc() {
                     }
 
                     egressFullyInitialized = true;
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+                    // Recovered rows must never race initial route publication.
+                    if (m_custody) m_custody->Start();
+#endif
                     m_inductsFullyLoadedMutex.lock();
                     m_inductsFullyLoaded = true;
                     m_inductsFullyLoadedMutex.unlock();
@@ -1135,6 +1215,8 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
     const uint8_t firstByte = bundleDataBegin[0];
     const bool isBpVersion6 = (firstByte == 6);
     const bool isBpVersion7 = (firstByte == ((4U << 5) | 31U));  //CBOR major type 4, additional information 31 (Indefinite-Length Array)
+    if (needsProcessing && !isBpVersion7 && (!m_endpoint.empty() ||
+            std::getenv("HDTN_CCS_DB") || std::getenv("HDTN_CCS_TRANSIT"))) return false;
     if (isBpVersion6) {
         static thread_local BundleViewV6 bv;
         if (!bv.LoadBundle(bundleDataBegin, bundleCurrentSize)) {
@@ -1211,7 +1293,47 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
 #endif
         Bpv7CbhePrimaryBlock & primary = bv.m_primaryBlockView.header;
         finalDestEid = primary.m_destinationEid;
-        requestsCustody = false; //custody unsupported at this time
+        requestsCustody = false;
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+        if (needsProcessing && (m_custody || std::getenv("HDTN_CCS_TRANSIT")) &&
+            !CcsCustody::ValidateTransit(bv)) return false;
+#endif
+        const bool endpoint = needsProcessing && !m_endpoint.empty();
+        const bool accepting = m_endpoint.compare(0, 6, "accept") == 0;
+        const auto expected = m_endpoint.find("bib") != std::string::npos ?
+            BPV7_BLOCK_TYPE_CODE::INTEGRITY : BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY;
+        // Match one operation on the payload. Unknown policies, duplicate
+        // targets, unsupported contexts and absent protection must fail closed.
+        auto shape = [&](bool protectedWire) {
+            unsigned count = 0;
+            std::set<uint64_t> numbers;
+            for (auto& block : bv.m_listCanonicalBlockView) {
+                auto& hdr = *block.headerPtr;
+                if (!hdr.m_blockNumber || !numbers.insert(hdr.m_blockNumber).second) return false;
+                if (hdr.m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::INTEGRITY ||
+                    hdr.m_blockTypeCode == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY) {
+                    auto* asb = dynamic_cast<Bpv7AbstractSecurityBlock*>(&hdr);
+                    if (!asb || hdr.m_blockTypeCode != expected ||
+                        asb->m_securityTargets.size() != 1 || asb->m_securityTargets[0] != 1) return false;
+                    ++count;
+                }
+            }
+            return count == unsigned(protectedWire);
+        };
+        if (endpoint) {
+            if (primary.m_crcType == BPV7_CRC_TYPE::NONE ||
+                (primary.m_bundleProcessingControlFlags & BPV7_BUNDLEFLAG::ADMINRECORD) != BPV7_BUNDLEFLAG::NO_FLAGS_SET ||
+                !shape(accepting)) return false;
+            auto& payload = bv.m_listCanonicalBlockView.back();
+            if (payload.headerPtr->m_crcType != BPV7_CRC_TYPE::NONE) {
+                if (accepting) return false;
+                // RFC 9173 §§3.8.1, 4.8.1. Render the payload too, since
+                // RenderInPlace only rewrites the prefix before the payload.
+                payload.headerPtr->m_crcType = BPV7_CRC_TYPE::NONE;
+                payload.SetManuallyModified();
+                if (!bv.Render(bundleCurrentSize + 16)) return false;
+            }
+        }
         if (needsProcessing) {
             if (finalDestEid == M_HDTN_EID_PING) {
                 //get payload block
@@ -1231,8 +1353,44 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
             isBundleForHdtnRouter = (finalDestEid == M_HDTN_EID_TO_ROUTER_BUNDLES);
             static constexpr BPV7_BUNDLEFLAG requiredPrimaryFlagsForEcho = BPV7_BUNDLEFLAG::NO_FLAGS_SET;
             const bool isEcho = (((primary.m_bundleProcessingControlFlags & requiredPrimaryFlagsForEcho) == requiredPrimaryFlagsForEcho) && (finalDestEid == M_HDTN_EID_ECHO));
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+            if (m_custody && (primary.m_bundleProcessingControlFlags & BPV7_BUNDLEFLAG::ADMINRECORD)
+                    != BPV7_BUNDLEFLAG::NO_FLAGS_SET)
+                return (usingZmqData || m_udpControls) && isAdminRecordForHdtnStorage &&
+                       m_custody->Process(bv,true);
+            if (m_custody && usingZmqData) return false;
+#endif
             if (!isAdminRecordForHdtnStorage) {
 #ifdef BPSEC_SUPPORT_ENABLED
+                // RFC 9173 §§4.4, 4.8.2. Adapt the two legal tag locations
+                // to the existing GCM verifier without changing any AAD.
+                // The wire frame is private until authentication succeeds.
+                if (endpoint && accepting && expected == BPV7_BLOCK_TYPE_CODE::CONFIDENTIALITY) {
+                    auto& payload = bv.m_listCanonicalBlockView.back();
+                    auto& target = *payload.headerPtr;
+                    if (target.m_blockTypeCode != BPV7_BLOCK_TYPE_CODE::PAYLOAD ||
+                        target.m_blockNumber != 1 || !target.m_dataPtr) return false;
+                    for (auto& block : bv.m_listCanonicalBlockView) {
+                        if (block.headerPtr->m_blockTypeCode != expected) continue;
+                        auto* bcb = dynamic_cast<Bpv7BlockConfidentialityBlock*>(block.headerPtr.get());
+                        if (!bcb || bcb->m_securityContextId != 2) return false;
+                        if (bcb->m_securityResults.empty()) {
+                            // Empty outer arrays, truncated tags and trailing ASB
+                            // fields are invalid. Never retry failed detached tags.
+                            const auto n = bcb->m_dataLength;
+                            if (n < 2 || !bcb->m_dataPtr || bcb->m_dataPtr[n-2] != 0x81 ||
+                                bcb->m_dataPtr[n-1] != 0x80 || target.m_dataLength < 16) return false;
+                            auto* tag = bcb->AppendAndGetPayloadAuthenticationTagPtr();
+                            if (!tag) return false;
+                            target.m_dataLength -= 16;
+                            const auto* start = target.m_dataPtr + target.m_dataLength;
+                            tag->assign(start, start + 16);
+                            payload.SetManuallyModified();
+                        }
+                        const auto tags = bcb->GetAllPayloadAuthenticationTagPtrs();
+                        if (tags.size() != 1 || !tags[0] || tags[0]->size() != 16) return false;
+                    }
+                }
                 //process acceptor and verifier roles
                 static thread_local BpSecPolicyProcessingContext policyProcessingCtx;
                 BpSecBundleProcessor::BpSecErrorFlist errorList;
@@ -1246,6 +1404,11 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                         printedMsg = true;
                     }
                 }
+                if (endpoint && (!errorList.empty() || (accepting &&
+                    std::none_of(bv.m_listCanonicalBlockView.begin(), bv.m_listCanonicalBlockView.end(),
+                        [expected](const BundleViewV7::Bpv7CanonicalBlockView& block) {
+                            return block.headerPtr->m_blockTypeCode == expected && block.markedForDeletion;
+                        })))) return false;
                 if(!dontDropBundle) {
                     return false; //drop bundle
                 }
@@ -1326,14 +1489,36 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                     bv.m_primaryBlockView.SetManuallyModified();
                 }
 
-                if (!bv.RenderInPlace(PaddedMallocatorConstants::PADDING_ELEMENTS_BEFORE)) {
+                // An appended tag changes the payload length. Rebuild the
+                // full authenticated frame rather than retaining its old suffix.
+                if (endpoint && accepting ? !bv.Render(bundleCurrentSize + 128) :
+                    !bv.RenderInPlace(PaddedMallocatorConstants::PADDING_ELEMENTS_BEFORE)) {
                     LOG_ERROR(subprocess) << "Process: bpv7 RenderInPlace failed";
                     return false;
                 }
+                if (endpoint && !shape(!accepting)) return false;
+                if (endpoint && accepting) {
+                    // RFC 9173 §§3.8.2, 4.8.2. No security service remains
+                    // on this payload. Recompute CRC-32C over the plaintext.
+                    auto& payload = bv.m_listCanonicalBlockView.back();
+                    payload.headerPtr->m_crcType = BPV7_CRC_TYPE::CRC32C;
+                    payload.SetManuallyModified();
+                    if (!bv.Render(bv.m_renderedBundle.size() + 16)) return false;
+                }
                 bundleCurrentSize = bv.m_renderedBundle.size();
+                if (bundleCurrentSize > m_hdtnConfig.m_maxBundleSizeBytes) return false;
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+                if (m_custody) return m_custody->Process(bv,false);
+#endif
             }
         }
-        if (usingZmqData) {
+        if (endpoint) {
+            // Render may own the bytes in a thread-local view. Transfer an
+            // independent copy to asynchronous egress before reusing it.
+            zmqMessageToSendUniquePtr = boost::make_unique<zmq::message_t>(
+                bv.m_renderedBundle.data(), bundleCurrentSize);
+        }
+        else if (usingZmqData) {
             zmq::message_t * rxBufRawPointer = new zmq::message_t(std::move(*zmqPaddedMessageUnderlyingDataUniquePtr));
             zmqMessageToSendUniquePtr = boost::make_unique<zmq::message_t>((void*)bv.m_renderedBundle.data(), bundleCurrentSize, CustomCleanupZmqMessage, rxBufRawPointer);
         }
@@ -1443,7 +1628,11 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
     //back to this point in the code once storage processes custody.
     m_availableDestOpportunisticNodeIdToTcpclInductMapMutex.lock();
     std::map<uint64_t, Induct*>::iterator tcpclInductIterator = m_availableDestOpportunisticNodeIdToTcpclInductMap.find(finalDestEid.nodeId);
-    const bool isOpportunisticLinkUp = (tcpclInductIterator != m_availableDestOpportunisticNodeIdToTcpclInductMap.end());
+    // The map entry can be erased as a peer disconnects. Keep only the
+    // induct (owned until ingress shutdown), never an iterator after unlock.
+    Induct* const replyInduct = tcpclInductIterator == m_availableDestOpportunisticNodeIdToTcpclInductMap.end()
+        ? nullptr : tcpclInductIterator->second;
+    const bool isOpportunisticLinkUp = replyInduct != nullptr;
     m_availableDestOpportunisticNodeIdToTcpclInductMapMutex.unlock();
     const bool bundleCameFromStorageModule = (!needsProcessing);
     bool needsFragmenting = (m_hdtnConfig.m_fragmentBundlesLargerThanBytes &&
@@ -1454,7 +1643,7 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                                       (bundleCameFromStorageModule || !(requestsCustody || isAdminRecordForHdtnStorage || needsFragmenting)) &&
                                       (!m_hdtnConfig.m_enforceBundlePriority);
     if (trySendOnOpportunisticLink) {
-        if (tcpclInductIterator->second->ForwardOnOpportunisticLink(finalDestEid.nodeId, *zmqMessageToSendUniquePtr, 3)) { //thread safe forward with 3 second timeout
+        if (replyInduct->ForwardOnOpportunisticLink(finalDestEid.nodeId, *zmqMessageToSendUniquePtr, 3)) { //thread safe forward with 3 second timeout
             sentDataOnOpportunisticLink = true;
         }
         else {
@@ -1512,6 +1701,12 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                 }
             }
             
+            // An accepted offer already has a durable owner. Do not grow
+            // a second independent queue during contact loss or saturation.
+            bool allowStorage = true;
+#ifdef HDTN_ENABLE_CCSDS_CUSTODY
+            if (m_custody && isBpVersion7 && !needsProcessing) allowStorage = false;
+#endif
             bool reservedStorageCutThroughPipelineAvailability = false;
             if (outductIndex != UINT64_MAX) {
                 BundlePipelineAckingSet& bundleCutThroughPipelineAckingSetObj = *(m_vectorBundlePipelineAckingSet[outductIndex]);
@@ -1526,7 +1721,7 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                     static const boost::posix_time::time_duration noDuration = boost::posix_time::seconds(0);
                     const boost::posix_time::time_duration& cutThroughTimeoutRef = (m_hdtnConfig.m_bufferRxToStorageOnLinkUpSaturation)
                         ? noDuration : M_MAX_INGRESS_BUNDLE_WAIT_ON_EGRESS_TIME_DURATION;
-                    const bool foundACutThroughPath = bundleCutThroughPipelineAckingSetObj.WaitForPipelineAvailabilityAndReserve(shouldCheckEgress, true,
+                    const bool foundACutThroughPath = bundleCutThroughPipelineAckingSetObj.WaitForPipelineAvailabilityAndReserve(shouldCheckEgress, allowStorage,
                         cutThroughTimeoutRef, fromIngressUniqueId, zmqMessageToSendUniquePtr->size(),
                         reservedEgressPipelineAvailability, reservedStorageCutThroughPipelineAvailability);
                     if (foundACutThroughPath) {
@@ -1582,6 +1777,7 @@ bool Ingress::Impl::ProcessPaddedData(uint8_t * bundleDataBegin, std::size_t bun
                 }
             }
         
+            if (useStorage && !allowStorage) return false;
             if (useStorage) { //storage
                 bool storageModuleAvailable = true;
                 if (!reservedStorageCutThroughPipelineAvailability) { //cut through path was not available for egress or storage, time to store the bundle

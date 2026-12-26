@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file BpSecPolicyManager.cpp
  * @author  Nadia Kortas <nadia.kortas@nasa.gov>
@@ -23,6 +24,7 @@
  */
 
 #include "BpSecPolicyManager.h"
+#include <openssl/rand.h>
 #include <boost/make_unique.hpp>
 #include <boost/algorithm/string/trim.hpp>
 #include "Uri.h"
@@ -919,6 +921,13 @@ bool BpSecPolicyManager::ProcessOutgoingBundle(BundleViewV7& bv,
     const BpSecPolicy& policy,
     const cbhe_eid_t& thisSecuritySourceEid)
 {
+    // RFC 9172 §3.9: the default contexts cannot originate both services
+    // for one payload. Reject overlap before mutating any canonical block.
+    if (policy.m_doConfidentiality) {
+        if (ctx.m_bcbTargetBlockNumbers.size() != 1) return false;
+        for (auto number : ctx.m_bibTargetBlockNumbers)
+            if (number == ctx.m_bcbTargetBlockNumbers.front()) return false;
+    }
     if (policy.m_doIntegrity) {
         if (!BpSecBundleProcessor::TryAddBundleIntegrity(ctx.m_hmacCtxWrapper,
             ctx.m_ctxWrapperKeyWrapOps,
@@ -944,7 +953,11 @@ bool BpSecPolicyManager::ProcessOutgoingBundle(BundleViewV7& bv,
         }
     }
     if (policy.m_doConfidentiality) {
-        ctx.m_ivStruct.SerializeAndIncrement(policy.m_use12ByteIv);
+        // Random construction across worker/process restarts. Limit the
+        // total encryptions per key across all senders (SP 800-38D §8.3).
+        auto& iv = ctx.m_ivStruct.m_initializationVector;
+        iv.resize(policy.m_use12ByteIv ? 12 : 16);
+        if (RAND_bytes(iv.data(), static_cast<int>(iv.size())) != 1) return false;
         if (!BpSecBundleProcessor::TryEncryptBundle(ctx.m_evpCtxWrapper,
             ctx.m_ctxWrapperKeyWrapOps,
             bv,

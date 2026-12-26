@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file TestBpsecDefault.cpp
  * @author  Nadia Kortas <nadia.kortas@nasa.gov>
@@ -863,7 +864,9 @@ BOOST_AUTO_TEST_CASE(DecryptThenEncryptBundleFullScopeTestCase)
         static const uint64_t targetBlockNumbers[2] = { 3, 1 };
 
         const uint64_t insertBcbBeforeThisBlockNumber = 1;
-        BOOST_REQUIRE(BpSecBundleProcessor::TryEncryptBundle(ctxWrapper,
+        // RFC 9173 §4.3.1. Decode the published example above, but a
+        // source must never encrypt two targets with one supplied IV.
+        BOOST_REQUIRE(!BpSecBundleProcessor::TryEncryptBundle(ctxWrapper,
             ctxWrapperKeyWrapOps,
             bv2,
             BPSEC_BCB_AES_GCM_AAD_SCOPE_MASKS::ALL_FLAGS_SET,
@@ -882,7 +885,7 @@ BOOST_AUTO_TEST_CASE(DecryptThenEncryptBundleFullScopeTestCase)
             std::string actualHex;
             BinaryConversions::BytesToHexString(bv2.m_renderedBundle, actualHex);
             boost::to_lower(actualHex);
-            BOOST_REQUIRE_EQUAL(actualHex, encryptedSerializedBundleString);
+            BOOST_REQUIRE_EQUAL(actualHex, expectedSerializedBundleWithBibString);
         }
     }
 

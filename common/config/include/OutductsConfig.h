@@ -98,6 +98,9 @@ struct outduct_element_config_t {
     bool doX509CertificateVerification;
     bool verifySubjectAltNameInX509Certificate;
     boost::filesystem::path certificationAuthorityPemFileForVerification;
+    // Local Apache-2.0 addition: paired client identity for mandatory TCPCLv4 TLS.
+    boost::filesystem::path clientCertificateChainPemFile;
+    boost::filesystem::path clientPrivateKeyPemFile;
 
     CONFIG_LIB_EXPORT outduct_element_config_t();
     CONFIG_LIB_EXPORT ~outduct_element_config_t();

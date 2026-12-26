@@ -96,11 +96,18 @@ bool OutductManager::LoadOutductsFromConfig(const OutductsConfig & outductsConfi
                 return false;
             }
 #endif
-            if (thisOutductConfig.tcpclAllowOpportunisticReceiveBundles) {
-                outductSharedPtr = std::make_shared<TcpclV4Outduct>(thisOutductConfig, myNodeId, uuidIndex, maxOpportunisticRxBundleSizeBytes, outductOpportunisticProcessReceivedBundleCallback);
+            // Local Apache-2.0 addition: never connect after a TLS initialization failure.
+            try {
+                if (thisOutductConfig.tcpclAllowOpportunisticReceiveBundles) {
+                    outductSharedPtr = std::make_shared<TcpclV4Outduct>(thisOutductConfig, myNodeId, uuidIndex, maxOpportunisticRxBundleSizeBytes, outductOpportunisticProcessReceivedBundleCallback);
+                }
+                else {
+                    outductSharedPtr = std::make_shared<TcpclV4Outduct>(thisOutductConfig, myNodeId, uuidIndex, maxOpportunisticRxBundleSizeBytes);
+                }
             }
-            else {
-                outductSharedPtr = std::make_shared<TcpclV4Outduct>(thisOutductConfig, myNodeId, uuidIndex, maxOpportunisticRxBundleSizeBytes);
+            catch (const std::exception& e) {
+                LOG_ERROR(subprocess) << "TCPCLv4 outduct initialization failed: " << e.what();
+                return false;
             }
         }
         else if (thisOutductConfig.convergenceLayer == "slip_over_uart") {

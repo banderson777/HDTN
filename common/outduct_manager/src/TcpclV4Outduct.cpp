@@ -27,6 +27,7 @@
 #include <memory>
 #include <boost/lexical_cast.hpp>
 #include "Uri.h"
+#include <stdexcept>
 
 static constexpr hdtn::Logger::SubProcess subprocess = hdtn::Logger::SubProcess::none;
 
@@ -53,20 +54,38 @@ TcpclV4Outduct::TcpclV4Outduct(const outduct_element_config_t & outductConfig, c
         Uri::GetIpnUriString(outductConfig.nextHopNodeId, 0), //ion 3.7.2 source code tcpcli.c line 1199 uses service number 0 for contact header:
         outductConfig.maxNumberOfBundlesInPipeline + 5, outductConfig.tcpclV4MyMaxRxSegmentSizeBytes, maxOpportunisticRxBundleSizeBytes, outductOpportunisticProcessReceivedBundleCallback)
 {
-#ifdef OPENSSL_SUPPORT_ENABLED
+    // Local Apache-2.0 addition: bind this outduct's identity before opening a socket.
+    const bool clientIdentity = !outductConfig.clientCertificateChainPemFile.empty() ||
+        !outductConfig.clientPrivateKeyPemFile.empty();
+#ifndef OPENSSL_SUPPORT_ENABLED
+    if (clientIdentity) {
+        throw std::invalid_argument("TCPCLv4 client credentials require OpenSSL");
+    }
+#else
+    if (clientIdentity && (!outductConfig.tryUseTls || !outductConfig.tlsIsRequired ||
+        !outductConfig.doX509CertificateVerification || !outductConfig.verifySubjectAltNameInX509Certificate ||
+        outductConfig.clientCertificateChainPemFile.empty() || outductConfig.clientPrivateKeyPemFile.empty() ||
+        outductConfig.certificationAuthorityPemFileForVerification.empty())) {
+        throw std::invalid_argument("Incomplete or insecure TCPCLv4 client configuration");
+    }
     if (outductConfig.tryUseTls) {
 #if (BOOST_VERSION < 106900)
         if (outductConfig.useTlsVersion1_3) {
             LOG_WARNING(subprocess) << "TLS Version 1.3 was specified but that requires compiling with boost version 1.69.0-beta1 or greater.. using TLS Version 1.2 instead.";
         }
 #endif
-        try {
-            m_shareableSslContext.load_verify_file(outductConfig.certificationAuthorityPemFileForVerification.string());//"C:/hdtn_ssl_certificates/cert.pem");
-            m_shareableSslContext.set_verify_mode(boost::asio::ssl::verify_peer);
-        }
-        catch (boost::system::system_error & e) {
-            LOG_ERROR(subprocess) << "TcpclV4Outduct constructor: " << e.what();
-            return;
+        m_shareableSslContext.load_verify_file(outductConfig.certificationAuthorityPemFileForVerification.string());
+        m_shareableSslContext.set_verify_mode(boost::asio::ssl::verify_peer);
+        if (clientIdentity) {
+            // Unattended startup must never prompt for a passphrase.
+            m_shareableSslContext.set_password_callback(
+                [](std::size_t, boost::asio::ssl::context::password_purpose) { return std::string(); });
+            m_shareableSslContext.use_certificate_chain_file(outductConfig.clientCertificateChainPemFile.string());
+            m_shareableSslContext.use_private_key_file(outductConfig.clientPrivateKeyPemFile.string(),
+                boost::asio::ssl::context::pem);
+            if (SSL_CTX_check_private_key(m_shareableSslContext.native_handle()) != 1) {
+                throw std::runtime_error("TCPCLv4 client key mismatch");
+            }
         }
         //ion 3.7.2 source code tcpcli.c line 1199 uses service number 0 for contact header:
         //isprintf(eid, sizeof eid, "ipn:" UVAST_FIELDSPEC ".0", getOwnNodeNbr());

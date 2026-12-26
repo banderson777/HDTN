@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file Bpv7CanonicalBlock.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -22,6 +23,7 @@
  */
 
 #include "codec/bpv7.h"
+#include <cstdlib>
 #include "codec/Bpv7Crc.h"
 #include "CborUint.h"
 #include <boost/format.hpp>
@@ -364,7 +366,13 @@ bool Bpv7CanonicalBlock::DeserializeBpv7(std::unique_ptr<Bpv7CanonicalBlock> & c
                 canonicalPtr = boost::make_unique<Bpv7BlockConfidentialityBlock>();
                 break;
             case BPV7_BLOCK_TYPE_CODE::PRIORITY:
-                canonicalPtr = boost::make_unique<Bpv7PriorityCanonicalBlock>();
+                // Type 13 has two incompatible meanings. A CCSDS process
+                // preserves the exact CTEB bytes for ingress and retries.
+                // Never infer priority from the first byte of a CTEB.
+                if (std::getenv("HDTN_CCS_DB") || std::getenv("HDTN_CCS_TRANSIT"))
+                    canonicalPtr = boost::make_unique<Bpv7CanonicalBlock>();
+                else
+                    canonicalPtr = boost::make_unique<Bpv7PriorityCanonicalBlock>();
                 break;
             case BPV7_BLOCK_TYPE_CODE::PAYLOAD:
             default:

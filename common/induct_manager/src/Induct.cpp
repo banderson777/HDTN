@@ -1,3 +1,4 @@
+// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 /**
  * @file Induct.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
@@ -94,8 +95,9 @@ bool Induct::ForwardOnOpportunisticLink(const uint64_t remoteNodeId, const uint8
 bool Induct::ForwardOnOpportunisticLink(const uint64_t remoteNodeId, zmq::message_t * zmqMsgPtr, padded_vector_uint8_t* vec8Ptr, const uint32_t timeoutSeconds) {
     m_mapNodeIdToOpportunisticBundleQueueMutex.lock();
     std::map<uint64_t, OpportunisticBundleQueue>::iterator obqIt = m_mapNodeIdToOpportunisticBundleQueue.find(remoteNodeId);
+    const bool found = obqIt != m_mapNodeIdToOpportunisticBundleQueue.end();
     m_mapNodeIdToOpportunisticBundleQueueMutex.unlock();
-    if (obqIt == m_mapNodeIdToOpportunisticBundleQueue.end()) {
+    if (!found) {
         LOG_ERROR(hdtn::Logger::SubProcess::none) << "Induct::ForwardOnOpportunisticLink: opportunistic link with remoteNodeId " << remoteNodeId << " does not exist";
         return false;
     }

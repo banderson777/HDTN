@@ -1,7 +1,16 @@
+# Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 add_library(ingress_async_lib
 	src/receive.cpp
 	src/IngressAsyncRunner.cpp
 	)
+option(HDTN_ENABLE_CCSDS_CUSTODY "Build the CCSDS 734.6 relay store" OFF)
+if(HDTN_ENABLE_CCSDS_CUSTODY)
+    find_package(SQLite3 3.31 REQUIRED)
+    find_package(OpenSSL REQUIRED)
+    target_sources(ingress_async_lib PRIVATE src/CcsCustody.cpp)
+    target_compile_definitions(ingress_async_lib PRIVATE HDTN_ENABLE_CCSDS_CUSTODY)
+    target_link_libraries(ingress_async_lib PRIVATE SQLite::SQLite3 OpenSSL::Crypto)
+endif()
 GENERATE_EXPORT_HEADER(ingress_async_lib)
 get_target_property(target_type ingress_async_lib TYPE)
 if (target_type STREQUAL SHARED_LIBRARY)

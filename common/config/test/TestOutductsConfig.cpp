@@ -64,3 +64,45 @@ BOOST_AUTO_TEST_CASE(OutductsConfigRatePrecisionMicroSecTestCase)
     BOOST_REQUIRE_EQUAL(oc1->m_outductElementConfigVector[i].rateLimitPrecisionMicroSec, 100000);
   }
 }
+
+// Local Apache-2.0 addition: verify optional TCPCLv4 client identity lifecycle.
+BOOST_AUTO_TEST_CASE(OutductClientIdentityTestCase)
+{
+    const auto file = Environment::GetPathHdtnSourceRoot() / "common" / "config" / "test" / "outducts.json";
+    const auto legacy = OutductsConfig::CreateFromJsonFilePath(file);
+    BOOST_REQUIRE(legacy);
+    auto pt = legacy->GetNewPropertyTree();
+    bool exercised = false;
+    for (auto& item : pt.get_child("outductVector")) {
+        auto& duct = item.second;
+        if (duct.get<std::string>("convergenceLayer") != "tcpcl_v4") {
+            continue;
+        }
+        exercised = true;
+        duct.put("tryUseTls", true);
+        duct.put("tlsIsRequired", true);
+        duct.put("useTlsVersion1_3", true);
+        duct.put("doX509CertificateVerification", true);
+        duct.put("verifySubjectAltNameInX509Certificate", true);
+        duct.put("clientCertificateChainPemFile", "client.pem");
+        duct.put("clientPrivateKeyPemFile", "client.key");
+        auto config = OutductsConfig::CreateFromPtree(pt);
+        BOOST_REQUIRE(config);
+        const auto roundTrip = OutductsConfig::CreateFromJson(config->ToJson());
+        BOOST_REQUIRE(roundTrip && *roundTrip == *config);
+        BOOST_REQUIRE(config->ToJson().find("client.pem") != std::string::npos);
+        BOOST_REQUIRE(config->ToJson().find("client.key") != std::string::npos);
+        OutductsConfig copy(*config);
+        BOOST_REQUIRE(copy == *config);
+        BOOST_REQUIRE(copy.SetValuesFromPropertyTree(legacy->GetNewPropertyTree()));
+        BOOST_REQUIRE(copy == *legacy);
+        BOOST_REQUIRE(copy.ToJson().find("clientPrivateKeyPemFile") == std::string::npos);
+        duct.put("clientPrivateKeyPemFile", "");
+        BOOST_REQUIRE(!OutductsConfig::CreateFromPtree(pt));
+        duct.put("clientPrivateKeyPemFile", "client.key");
+        duct.add("clientPrivateKeyPemFile", "other.key");
+        BOOST_REQUIRE(!OutductsConfig::CreateFromPtree(pt));
+        break;
+    }
+    BOOST_REQUIRE(exercised);
+}
