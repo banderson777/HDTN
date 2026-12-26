@@ -1,5 +1,5 @@
-// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
-﻿/**
+﻿// Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
+/**
  * @file receive.cpp
  * @author  Brian Tomko <brian.j.tomko@nasa.gov>
  * @author  Gilbert Clark
