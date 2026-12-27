@@ -1,6 +1,7 @@
 # Modified in the banderson777 fork for CCSDS and BPSec interoperability (Apache-2.0).
 add_executable(unit-tests
     src/test_main.cpp
+    src/TestPendingOutductLinks.cpp
     ../../common/tcpcl/test/TestTcpcl.cpp
 	../../common/tcpcl/test/TestTcpclV4.cpp
 	../../common/slip_over_uart/test/TestSlip.cpp
@@ -115,6 +116,7 @@ set_property(
 if(HDTN_ENABLE_CCSDS_CUSTODY AND ENABLE_BPSEC)
     add_executable(hdtn-interop-tests EXCLUDE_FROM_ALL
         src/test_main.cpp
+        src/TestPendingOutductLinks.cpp
         ../../common/bpcodec/test/TestBundleViewV7.cpp
         ../../common/bpcodec/test/TestBpsecDefaultSecurityContexts.cpp
         ../../common/bpcodec/test/TestBpv7Crc.cpp

@@ -36,6 +36,7 @@
 #include "codec/bpv6.h"
 #include "Logger.h"
 #include "message.hpp"
+#include "PendingOutductLinks.hpp"
 #include <boost/asio.hpp>
 #include <boost/thread.hpp>
 #include "InductManager.h"
@@ -90,7 +91,8 @@ struct Ingress::Impl : private boost::noncopyable {
 private:
     void ReadZmqAcksThreadFunc();
     void ZmqTelemThreadFunc();
-    void RouterEventHandler();
+    void RouterEventHandler(hdtn::PendingOutductLinks* pending);
+    void SetOutductLinkState(uint64_t index, bool up);
     bool ProcessPaddedData(uint8_t* bundleDataBegin, std::size_t bundleCurrentSize,
         std::unique_ptr<zmq::message_t>& zmqPaddedMessageUnderlyingDataUniquePtr, padded_vector_uint8_t& paddedVecMessageUnderlyingData,
         const bool usingZmqData, const bool needsProcessing, const bool isSafeToYieldThisThread);
@@ -145,7 +147,7 @@ private:
         uint64_t m_maxBundleSizeBytesInPipeline;
         uint64_t m_nextHopNodeId;
     public:
-        bool m_linkIsUp;
+        std::atomic<bool> m_linkIsUp;
     };
     typedef std::unique_ptr<BundlePipelineAckingSet> BundlePipelineAckingSetPtr;
 
@@ -749,12 +751,17 @@ void Ingress::Impl::ReadZmqAcksThreadFunc() {
     AllOutductCapabilitiesTelemetry_t aoct;
     m_aoctNeedsProcessing = false;
     bool egressFullyInitialized = false;
+    hdtn::PendingOutductLinks startupLinks(m_hdtnConfig.m_outductsConfig.m_outductElementConfigVector.size());
 
     while (m_running.load(std::memory_order_acquire)) { //keep thread alive if running
         //relaxed read ok.. this thread is only one that writes to m_aoctNeedsProcessing
         if (m_aoctNeedsProcessing.load(std::memory_order_relaxed) && m_sharedMutexFinalDestsToOutductArrayIndexMaps.try_lock()) { //try to gain exclusive access
             ingress_exclusive_lock_t lockExclusive(m_sharedMutexFinalDestsToOutductArrayIndexMaps, ingress_adopt_lock);
             m_aoctNeedsProcessing.store(false, std::memory_order_release); //release => inform other thread of the change
+            if (!hdtn::PendingOutductLinks::Ordered(aoct.outductCapabilityTelemetryList)) {
+                LOG_ERROR(subprocess) << "out of order outductArrayIndex received";
+                continue;
+            }
             const bool isInitial = m_vectorBundlePipelineAckingSet.empty();
             if (isInitial) {
                 LOG_INFO(subprocess) << "Ingress received initial " << aoct.outductCapabilityTelemetryList.size() << " outduct telemetries from egress";
@@ -770,19 +777,7 @@ void Ingress::Impl::ReadZmqAcksThreadFunc() {
                 m_mapFinalDestNodeIdToOutductArrayIndex.clear();
                 m_mapFinalDestEidToOutductArrayIndex.clear();
 
-                bool foundError = false;
-                uint64_t expectedIndex = 0;
-                for (std::list<OutductCapabilityTelemetry_t>::const_iterator itAoct = aoct.outductCapabilityTelemetryList.cbegin();
-                    itAoct != aoct.outductCapabilityTelemetryList.cend();
-                    ++itAoct, ++expectedIndex)
-                {
-                    const OutductCapabilityTelemetry_t& oct = *itAoct;
-                    if (oct.outductArrayIndex != expectedIndex) {
-                        foundError = true;
-                        LOG_ERROR(subprocess) << "outduct capability update but out of order outductArrayIndex received";
-                        break;
-                    }
-
+                for (const auto& oct : aoct.outductCapabilityTelemetryList) {
                     if (isInitial) {
                         m_vectorBundlePipelineAckingSet.emplace_back(boost::make_unique<BundlePipelineAckingSet>(oct.maxBundlesInPipeline, oct.maxBundleSizeBytesInPipeline, oct.nextHopNodeId, false));
                     }
@@ -803,7 +798,14 @@ void Ingress::Impl::ReadZmqAcksThreadFunc() {
                     }
                 }
 
-                if ((!foundError) && (!egressFullyInitialized)) { //first time this outduct capabilities telemetry received, start remaining ingress threads
+                if (!egressFullyInitialized) { //first time this outduct capabilities telemetry received, start remaining ingress threads
+                    // Install early state under the same exclusive lock as the routes,
+                    // before any induct or recovered custody row can use them.
+                    const std::size_t rejected = startupLinks.Replay(m_vectorBundlePipelineAckingSet.size(),
+                        [this](uint64_t index, bool up) { SetOutductLinkState(index, up); });
+                    if (rejected) {
+                        LOG_ERROR(subprocess) << "Ingress ignored " << rejected << " unknown startup outducts";
+                    }
                     m_singleStorageBundlePipelineAckingSet.Update(STORAGE_MAX_BUNDLES_IN_PIPELINE * 2, //*2 because egress map ignored and the acking set divides by 2
                         m_hdtnConfig.m_maxBundleSizeBytes * 2, UINT64_MAX, false);
 
@@ -942,7 +944,7 @@ void Ingress::Impl::ReadZmqAcksThreadFunc() {
                 }
             }
             if (items[2].revents & ZMQ_POLLIN) { //events from Router
-                RouterEventHandler();
+                RouterEventHandler(egressFullyInitialized ? nullptr : &startupLinks);
             }
             
         }
@@ -1137,7 +1139,26 @@ void Ingress::Impl::ReadTcpclOpportunisticBundlesFromEgressThreadFunc() {
     LOG_INFO(subprocess) << "totalOpportunisticBundlesFromEgress: " << totalOpportunisticBundlesFromEgress;
 }
 
-void Ingress::Impl::RouterEventHandler() {
+// Called on the ack reader with the routing table locked (exclusive during
+// initial installation, shared thereafter). Bundle readers also hold shared
+// locks, so the independently changing link bit must be atomic.
+void Ingress::Impl::SetOutductLinkState(uint64_t index, bool up) {
+    if (index >= m_vectorBundlePipelineAckingSet.size()) {
+        LOG_ERROR(subprocess) << "link change with out of bounds outductArrayIndex " << index;
+        return;
+    }
+    BundlePipelineAckingSet& pipeline = *m_vectorBundlePipelineAckingSet[index];
+    if (pipeline.m_linkIsUp.exchange(up) != up) {
+        if (up) {
+            LOG_INFO(subprocess) << "Ingress sending bundles to egress for outductArrayIndex=" << index;
+        }
+        else {
+            LOG_INFO(subprocess) << "Sending bundles to storage for down outductArrayIndex=" << index;
+        }
+    }
+}
+
+void Ingress::Impl::RouterEventHandler(hdtn::PendingOutductLinks* pending) {
     hdtn::IreleaseChangeHdr releaseChangeHdr;
     const zmq::recv_buffer_result_t res = m_zmqSubSock_boundRouterToConnectingIngressPtr->recv(zmq::mutable_buffer(&releaseChangeHdr, sizeof(releaseChangeHdr)), zmq::recv_flags::none);
     if (!res) {
@@ -1147,30 +1168,18 @@ void Ingress::Impl::RouterEventHandler() {
         LOG_ERROR(subprocess) << "message mismatch with IreleaseChangeHdr: untruncated = " << res->untruncated_size
             << " truncated = " << res->size << " expected = " << sizeof(releaseChangeHdr);
     }
-    else if (releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKUP) {
-        ingress_shared_lock_t lockShared(m_sharedMutexFinalDestsToOutductArrayIndexMaps);
-        if (releaseChangeHdr.outductArrayIndex < m_vectorBundlePipelineAckingSet.size()) {
-            BundlePipelineAckingSet& bundlePipelineAckingSetObj = *(m_vectorBundlePipelineAckingSet[releaseChangeHdr.outductArrayIndex]);
-            if (!bundlePipelineAckingSetObj.m_linkIsUp) {
-                bundlePipelineAckingSetObj.m_linkIsUp = true; //no mutex needed as this flag is only set from ReadZmqAcksThreadFunc
-                LOG_INFO(subprocess) << "Ingress sending bundles to egress for outductArrayIndex=" << releaseChangeHdr.outductArrayIndex;
+    else if ((releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKUP) ||
+             (releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKDOWN)) {
+        const bool up = releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKUP;
+        const uint64_t index = releaseChangeHdr.outductArrayIndex;
+        if (pending) {
+            if (!pending->Record(index, up)) {
+                LOG_ERROR(subprocess) << "startup link change with unknown outductArrayIndex " << index;
             }
         }
         else {
-            LOG_ERROR(subprocess) << "link up message received with out of bounds outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
-        }
-    }
-    else if (releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKDOWN) {
-        ingress_shared_lock_t lockShared(m_sharedMutexFinalDestsToOutductArrayIndexMaps);
-        if (releaseChangeHdr.outductArrayIndex < m_vectorBundlePipelineAckingSet.size()) {
-            BundlePipelineAckingSet& bundlePipelineAckingSetObj = *(m_vectorBundlePipelineAckingSet[releaseChangeHdr.outductArrayIndex]);
-            if (bundlePipelineAckingSetObj.m_linkIsUp) {
-                bundlePipelineAckingSetObj.m_linkIsUp = false; //no mutex needed as this flag is only set from ReadZmqAcksThreadFunc
-                LOG_INFO(subprocess) << "Sending bundles to storage for down outductArrayIndex=" << releaseChangeHdr.outductArrayIndex;
-            }
-        }
-        else {
-            LOG_ERROR(subprocess) << "link down message received with out of bounds outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
+            ingress_shared_lock_t lockShared(m_sharedMutexFinalDestsToOutductArrayIndexMaps);
+            SetOutductLinkState(index, up);
         }
     }
     else if (releaseChangeHdr.base.type == HDTN_MSGTYPE_BUNDLES_FROM_ROUTER) {

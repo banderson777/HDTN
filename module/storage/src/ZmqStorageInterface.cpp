@@ -23,6 +23,7 @@
 
 #include "ZmqStorageInterface.h"
 #include "message.hpp"
+#include "PendingOutductLinks.hpp"
 #include "BundleStorageManagerMT.h"
 #include "BundleStorageManagerAsio.h"
 #include "Logger.h"
@@ -1237,7 +1238,7 @@ void ZmqStorageInterface::Impl::ThreadFunc() {
 
     
 
-    std::map<uint64_t, bool> mapOuductArrayIndexToPendingLinkChangeEvent; //in case router sends events before egress fully initialized
+    hdtn::PendingOutductLinks startupLinks(m_hdtnConfig.m_outductsConfig.m_outductElementConfigVector.size());
     bool egressFullyInitialized = false;
 
 
@@ -1463,6 +1464,9 @@ void ZmqStorageInterface::Impl::ThreadFunc() {
                     else if (!aoct.SetValuesFromJsonCharArray((char*)zmqMessageOutductTelem.data(), zmqMessageOutductTelem.size())) {
                         LOG_ERROR(subprocess) << "error deserializing AllOutductCapabilitiesTelemetry";
                     }
+                    else if (!hdtn::PendingOutductLinks::Ordered(aoct.outductCapabilityTelemetryList)) {
+                        LOG_ERROR(subprocess) << "out of order outductArrayIndex received";
+                    }
                     else {
 
                         if (m_vectorOutductInfo.empty()) {
@@ -1507,25 +1511,15 @@ void ZmqStorageInterface::Impl::ThreadFunc() {
                             }
                             
 
-                            //in case router sent release messages first
-                            for (std::map<uint64_t, bool>::const_iterator it = mapOuductArrayIndexToPendingLinkChangeEvent.cbegin();
-                                it != mapOuductArrayIndexToPendingLinkChangeEvent.cend(); ++it)
-                            {
-                                const uint64_t outductArrayIndex = it->first;
-                                const bool linkIsUp = it->second;
-                                if (outductArrayIndex < m_vectorOutductInfo.size()) {
-                                    OutductInfo_t& info = *(m_vectorOutductInfo[outductArrayIndex]);
-                                    if (info.linkIsUp != linkIsUp) {
-                                        info.linkIsUp = linkIsUp;
-                                        LOG_INFO(subprocess) << "outductArrayIndex=" << outductArrayIndex << ") will " 
-                                            << ((linkIsUp) ? "be" : "STOP BEING") << " released from storage";
-                                    }
-                                }
-                                else {
-                                    LOG_ERROR(subprocess) << "release message received with out of bounds outductArrayIndex " << outductArrayIndex;
+                            if (!egressFullyInitialized) {
+                                const std::size_t rejected = startupLinks.Replay(m_vectorOutductInfo.size(),
+                                    [this](uint64_t index, bool up) {
+                                        m_vectorOutductInfo[index]->linkIsUp = up;
+                                    });
+                                if (rejected) {
+                                    LOG_ERROR(subprocess) << "Storage ignored " << rejected << " unknown startup outducts";
                                 }
                             }
-                            mapOuductArrayIndexToPendingLinkChangeEvent.clear();
 
                             RepopulateUpLinksVec();
 
@@ -1660,10 +1654,8 @@ void ZmqStorageInterface::Impl::ThreadFunc() {
                             LOG_ERROR(subprocess) << "link up message received with out of bounds outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
                         }
                     }
-                    else {
-                        mapOuductArrayIndexToPendingLinkChangeEvent[releaseChangeHdr.outductArrayIndex] = true;
-                        LOG_INFO(subprocess) << " outductArrayIndex=" << releaseChangeHdr.outductArrayIndex
-                            << ") will be released from storage once egress is fully initialized";
+                    else if (!startupLinks.Record(releaseChangeHdr.outductArrayIndex, true)) {
+                        LOG_ERROR(subprocess) << "unknown startup outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
                     }
                 }
                 else if (releaseChangeHdr.base.type == HDTN_MSGTYPE_ILINKDOWN) {
@@ -1676,10 +1668,8 @@ void ZmqStorageInterface::Impl::ThreadFunc() {
                             LOG_ERROR(subprocess) << "link down message received with out of bounds outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
                         }
                     }
-                    else {
-                        mapOuductArrayIndexToPendingLinkChangeEvent[releaseChangeHdr.outductArrayIndex] = true;
-                        LOG_INFO(subprocess) << " outductArrayIndex=" << releaseChangeHdr.outductArrayIndex
-                            << ") will STOP BEING released from storage once egress is fully initialized";
+                    else if (!startupLinks.Record(releaseChangeHdr.outductArrayIndex, false)) {
+                        LOG_ERROR(subprocess) << "unknown startup outductArrayIndex " << releaseChangeHdr.outductArrayIndex;
                     }
                 }
                 else {

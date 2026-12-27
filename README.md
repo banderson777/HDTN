@@ -15,7 +15,19 @@ these changes. Retain the NASA source notices and [license](LICENSE.md).
   can authenticate to the Rust listener. This does not add a client
   certificate requirement to HDTN listeners.
 
-Both patches are included. Do not apply them again. For the combined
+* The startup fix retains the latest router state per configured outduct
+  while ingress and storage wait for the first valid capability snapshot.
+  The sockets can become readable together. Earlier ingress versions applied
+  the link notification before installing the table and discarded the event.
+  Storage also recorded a pre-initialization down event as up. Workers now
+  check the configured bound, validate snapshot ordinals before indexing,
+  replay against the installed bound once, and free the pending entries.
+  A missing notification leaves the outduct down. Ingress publishes the state
+  under the route lock before starting inducts and uses an atomic link flag
+  for later concurrent reads. Normal link transitions and retry timers retain
+  their existing policy. No new configuration option is needed.
+
+These changes are included. Do not apply them again. For the combined
 Linux build, install the upstream dependencies and SQLite development
 files. Run from the source root with Ninja and OpenSSL support.
 
@@ -29,6 +41,10 @@ work=$(mktemp -d)
 (cd "$work" && "$HDTN_SOURCE_ROOT/build/tests/unit_tests/hdtn-interop-tests" --report_level=short)
 ```
 
+The test executable includes three startup-state regressions. Run just
+those with `--run_test=StartupLinks*`. For a live forced-order reproduction
+and the encrypted HDTN to ION tests, see the
+[AlmaLinux startup report](https://github.com/banderson777/bpsec-bplib-integration/blob/main/docs/alma-hdtn-startup.md).
 The test executable uses its working directory for logs and statistics.
 Keep the supplied test profiles on isolated networks. The
 [relay matrix](https://github.com/banderson777/bpsec-bplib-integration/blob/main/docs/alma-cla-resources.md)
