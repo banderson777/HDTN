@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Bound TCPCLv4 acknowledgement storage to 65,536 pending segments per link.
+  A peer advertising an unlimited transfer MRU no longer sizes the local ring
+  directly. Check both negotiated limits and available slots for the full
+  transfer before taking ownership. Zero MRUs are invalid. Larger transfers
+  need a suitable segment MRU. TLS and peer validation are unchanged.
+  Run the arithmetic and admission checks with
+  `c++ -std=c++11 -Wall -Wextra -Werror common/tcpcl/test/AckWindowStandalone.cc -o /tmp/ack-window && /tmp/ack-window`.
+
 ### Added
 
 ### Changed

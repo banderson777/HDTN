@@ -23,6 +23,7 @@
 
 #include <string>
 #include "TcpclV4BidirectionalLink.h"
+#include "TcpclV4AckWindow.h"
 #include "Logger.h"
 #include <boost/lexical_cast.hpp>
 #include <memory>
@@ -676,6 +677,13 @@ bool TcpclV4BidirectionalLink::BaseClass_Forward(std::unique_ptr<zmq::message_t>
     }
 
         
+    // Single producer. Reserve room for every segment before moving
+    // user data or publishing the first ACK slot for this transfer.
+    if (!m_base_segmentsToAckCbPtr || !hdtn::tcpclv4::canQueue(
+            dataSize, m_base_remoteMaxRxSegmentSizeBytes, m_base_remoteMaxRxBundleSizeBytes,
+            m_base_segmentsToAckCbPtr->NumInBuffer(), m_base_maxUnackedSegments)) {
+        return false;
+    }
     m_base_telem.totalBundlesSent.fetch_add(1, std::memory_order_relaxed);
     m_base_telem.totalBundleBytesSent.fetch_add(dataSize, std::memory_order_relaxed);
 
@@ -1009,9 +1017,8 @@ void TcpclV4BidirectionalLink::BaseClass_SessionInitCallback(uint16_t keepAliveI
 
     m_base_remoteMaxRxSegmentSizeBytes = segmentMru;
     m_base_remoteMaxRxBundleSizeBytes = transferMru;
-    if (m_base_remoteMaxRxSegmentSizeBytes == 0) {
-        LOG_ERROR(subprocess) << M_BASE_IMPLEMENTATION_STRING_FOR_COUT << ": BaseClass_SessionInitCallback: remote has 0 for segment MRU";
-        //DoTcpclShutdown(false, false);
+    if (!segmentMru || !transferMru) {
+        LOG_ERROR(subprocess) << M_BASE_IMPLEMENTATION_STRING_FOR_COUT << ": invalid zero TCPCLv4 MRU";
         return;
     }
     if (m_base_remoteMaxRxSegmentSizeBytes > m_base_remoteMaxRxBundleSizeBytes) {
@@ -1020,9 +1027,11 @@ void TcpclV4BidirectionalLink::BaseClass_SessionInitCallback(uint16_t keepAliveI
         m_base_remoteMaxRxSegmentSizeBytes = m_base_remoteMaxRxBundleSizeBytes;
     }
 
-    m_base_remoteMaxRxSegmentsPerBundle = ((m_base_remoteMaxRxBundleSizeBytes / m_base_remoteMaxRxSegmentSizeBytes) + 1);
-    m_base_maxUnackedSegments = (m_base_remoteMaxRxSegmentsPerBundle * M_BASE_MY_MAX_TX_UNACKED_BUNDLES);
-    m_base_ackCbSize = m_base_maxUnackedSegments + 10;
+    m_base_remoteMaxRxSegmentsPerBundle = hdtn::tcpclv4::segments(
+        m_base_remoteMaxRxBundleSizeBytes, m_base_remoteMaxRxSegmentSizeBytes);
+    m_base_maxUnackedSegments = hdtn::tcpclv4::ackWindow(
+        m_base_remoteMaxRxSegmentsPerBundle, M_BASE_MY_MAX_TX_UNACKED_BUNDLES);
+    m_base_ackCbSize = m_base_maxUnackedSegments + 1; // SPSC ring reserves one empty slot
     m_base_segmentsToAckCbPtr = boost::make_unique<CircularIndexBufferSingleProducerSingleConsumerConfigurable>(m_base_ackCbSize);
     m_base_segmentsToAckCbVec.resize(m_base_ackCbSize);
     m_base_userDataCbVec.resize(m_base_ackCbSize);
